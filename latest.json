@@ -1,0 +1,8 @@
+{
+    "version":  "0.3.10",
+    "url":  "https://github.com/Moyan121/VPKeeper/releases/latest/download/VPKeeper.exe",
+    "sha256":  "f591960314c052706f16f744a78bde2f018ec39f3690291baeb232f45cf8afb0",
+    "size":  7927296,
+    "date":  "2027-01-01",
+    "notes":  "自 v0.3.6 以来的更新：\n- 界面缩放滑块改为松开鼠标后再应用，不再拖动过程中抖动（v0.3.7）\n- 设置界面重新规划：左侧导航（外观/下载/目录/关于）+ 卡片分组布局（v0.3.8）\n- 默认界面缩放调整为 110%（v0.3.9）\n- 检查更新支持多个更新源并行尝试（GitHub Release / GitHub API / raw / jsDelivr / gh-proxy），全部失败时汇总原因；更新弹窗新增「镜像下载」按钮（v0.3.10）"
+}
