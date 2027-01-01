@@ -7166,9 +7166,6 @@ fn status_line(
         bits.push("已禁用".to_string());
     }
     bits.push(a.category.effective.label().to_string());
-    if !a.tags.is_empty() {
-        bits.push(a.tags.join(" / "));
-    }
     let mut col = weak;
     if enabled_now {
         if let Some(sev) = conflict_sev {
