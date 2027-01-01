@@ -1,5 +1,3 @@
 /target/
 /.tools/
 /dist/
-deploy.local.json
-coscli_output/
