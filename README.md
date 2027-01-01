@@ -183,21 +183,21 @@ cargo build --release      # 产物 target/release/vpkeeper.exe，约 7.6 MB，�
 
 `build.rs` 会用 `windres` 把 `assets/app.rc`（`assets/icon.ico` 图标 + 版本信息）编进 exe；找不到 `windres` 时只打警告、跳过 exe 图标，其余功能不受影响。窗口/任务栏图标另外在启动时从 `assets/icon.png` 设置。`dist/` 下交付文件名为 `VPKeeper.exe`（`target/release/vpkeeper.exe` 的直接副本）。
 
-### 一键发布（固定下载链接）
+### 发布（GitHub Releases 固定链接）
 
-给自己和朋友用时，用 `deploy.bat`（或 `.\deploy.ps1`）一条命令完成「测试 → 编译 release → 更新 `dist\VPKeeper.exe` → 上传腾讯云 COS」：
+用 `deploy-github.ps1` 一条命令完成「测试 → 编译 release → 生成 `latest.json` → 创建/更新 GitHub Release → 上传 `VPKeeper.exe` 与 `latest.json`」：
 
-- 上传配置放在项目根目录 `deploy.local.json`（模板见 `deploy.local.example.json`，已加入 `.gitignore`，内含 `secret_id` / `secret_key` / `bucket` / `region` / `object_key`；不要提交或外传）。建议用只授权 COS 的子账号密钥，而不是主账号密钥。
-- 可选参数：`-SkipTests` 跳过单测、`-NoUpload` 只构建并更新 `dist\VPKeeper.exe`、`-NoBuild` 不编译直接上传 `dist\VPKeeper.exe`、`-Notes "本次更新说明"` 写入 `latest.json` 的 `notes`。
-- 上传使用 `.tools\coscli.exe`，写入 `Cache-Control: no-cache` 与 `public-read`，上传后自动 HEAD 校验公开链接并打印固定下载地址：`https://<bucket>.cos.<region>.myqcloud.com/VPKeeper.exe`（当前：`https://vpkeeper-1591767098.cos.ap-beijing.myqcloud.com/VPKeeper.exe`）。
-- 发布时同时生成并上传更新清单 `latest.json`（`version` 取 `Cargo.toml`、`url` 为下载链接、`sha256` / `size` / `date` / `notes`），当前地址：`https://vpkeeper-1591767098.cos.ap-beijing.myqcloud.com/latest.json`。
-- 存储桶需为「公有读私有写」；`dist\VPKeeper.exe` 正在运行时（VPKeeper 开着）脚本会提示并改为直接上传 `target\release\vpkeeper.exe`，关闭后再发布一次即可同步 `dist`。
-- 朋友只需收藏该链接，刷新即拿到最新版（同名覆盖，链接不变）。
+- 需要 GitHub Token（classic，勾选 `repo`）：通过环境变量 `GITHUB_TOKEN` 或 `-Token` 传入，不写入任何文件。
+- 可选参数：`-SkipTests` 跳过单测、`-NoBuild` 不重新编译直接重传、`-Notes "本次更新说明"` 写入 Release 正文与 `latest.json` 的 `notes`、`-Owner` / `-Repo` 覆盖仓库（默认 `Moyan121/VPKeeper`）。
+- 固定下载链接：`https://github.com/Moyan121/VPKeeper/releases/latest/download/VPKeeper.exe`
+- 更新清单：`https://github.com/Moyan121/VPKeeper/releases/latest/download/latest.json`（字段 `version` / `url` / `sha256` / `size` / `date` / `notes`）
+- 每次发布自动创建 `v<版本号>` Release、替换同名附件并校验远端 `latest.json` 版本一致；链接不变，老用户刷新/检查更新即拿到新版。
+- 旧版 `deploy.ps1` 仍保留（腾讯云 COS 方案），现仅用于给仍指向 COS 清单的 0.3.0 用户推送迁移提示；0.3.0 之后的应用内检查更新默认读 GitHub 清单。
 
 ### 应用内检查更新
 
 - 启动时自动检查（可在 设置 → 关于 → 更新 关闭「启动时自动检查」），也可在 设置 → 关于 点「检查更新」手动检查。
-- 读取固定清单 → 与当前版本比较 → 发现新版本时弹窗展示版本对比和更新说明，点「打开下载链接」用默认浏览器（Windows `ShellExecuteW`）打开固定下载链接，下载后覆盖原来的 `VPKeeper.exe` 即可；也可以点「复制链接」手动粘贴到浏览器。
+- 读取 GitHub Release 最新清单（`releases/latest/download/latest.json`）→ 与当前版本比较 → 发现新版本时弹窗展示版本对比和更新说明，点「打开下载链接」用默认浏览器（Windows `ShellExecuteW`）打开固定下载链接，下载后覆盖原来的 `VPKeeper.exe` 即可；也可以点「复制链接」手动粘贴到浏览器。
 - 清单地址可用环境变量 `VPKEEPER_UPDATE_URL` 覆盖（本地测试 / 镜像用）。下载与自替换不在应用内执行，避免程序替换自身时的权限与占用问题。
 
 ## 已验证
@@ -231,6 +231,7 @@ cargo build --release      # 产物 target/release/vpkeeper.exe，约 7.6 MB，�
 - 本地 mod 封面实测：`枪械 l 甘城2011.vpk`（92.4 MB，内嵌 `addonimage.jpg` 546 KB）与 `阿芙铁喷 v1.3.vpk`（10.4 MB，内嵌 765 KB）在沙盒库中启动新版后被自动抽出同名 `.jpg`，列表缩略图正常显示；真实库 `文档\L4D2-Mods` 下两文件封面已生成。
 - 固定链接发布实测：子账号密钥上传 `vpkeeper-1591767098`（`ap-beijing`）成功，`deploy.ps1` 端到端跑通（VPKeeper 运行中自动回退上传 `target\release\vpkeeper.exe`）；`https://vpkeeper-1591767098.cos.ap-beijing.myqcloud.com/VPKeeper.exe` 返回 HTTP 200、`Content-Type: application/x-msdownload`、`Cache-Control: no-cache`，下载文件 SHA-256 与本地 release 构建一致。
 - 应用内检查更新实测（0.3.0，`cargo test` 87 项通过）：本地假清单（v9.9.9）下启动自动弹窗，版本对比、更新说明、「打开下载链接 / 复制链接 / 稍后」正常，点「复制链接」剪贴板写入链接、点「打开下载链接」`ShellExecuteW` 返回成功；真实 COS 清单下启动不弹窗，设置 → 关于 → 更新 显示「已是最新版本（v0.3.0）」；`deploy.ps1` 上传的 `latest.json`（version 0.3.0）与 COS 上 `VPKeeper.exe` 的 SHA-256 均与本地 `dist\VPKeeper.exe` 一致（`51fe9db2…`）。
+- 迁移到 GitHub Releases 实测（0.3.1）：源码推送 `Moyan121/VPKeeper`（main），`deploy-github.ps1` 发布 `v0.3.1` 并上传 `VPKeeper.exe`（sha256 `2009a04b…`，7,747,584 字节）与 `latest.json`，远端校验一致；旧版 0.3.0（从 COS 下载）启动自动弹窗显示「发现新版本 v0.3.1」且链接为 GitHub Release 下载地址；0.3.1 新增 `github_manifest_reachable` 实测测试对真实 GitHub 清单返回 `current=0.3.1 manifest=0.3.1 newer=false`（`cargo test` 87 通过 + 1 ignored 手工测试）。
 
 ## 不做
 

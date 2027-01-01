@@ -173,6 +173,20 @@ mod tests {
         assert_eq!(parse_version(""), None);
     }
 
+    /// Hits the real GitHub release manifest; run manually with
+    /// `cargo test github_manifest_reachable -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn github_manifest_reachable() {
+        let outcome = check(MANIFEST_URL).expect("fetch GitHub latest.json");
+        println!(
+            "current={} manifest={} newer={}",
+            outcome.current, outcome.manifest.version, outcome.newer
+        );
+        assert!(parse_version(&outcome.manifest.version).is_some());
+        assert!(outcome.manifest.url.starts_with("https://github.com/"));
+    }
+
     #[test]
     fn manifest_parses_with_optional_fields() {
         let m: Manifest = serde_json::from_str(
