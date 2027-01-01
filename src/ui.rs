@@ -954,6 +954,8 @@ enum Op {
     Import,
     Push,
     Migrate,
+    /// Moving the library folder to a new location.
+    MoveLibrary,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1019,6 +1021,11 @@ enum Msg {
     Imported { ok: usize, errors: Vec<String>, imported: Vec<String> },
     Pushed { result: Result<library::PushOutcome, String>, state: Box<LibraryState> },
     Migrated { result: Result<library::MigrateOutcome, String>, state: Box<LibraryState> },
+    LibraryMoved {
+        from: PathBuf,
+        to: PathBuf,
+        result: Result<library::MoveOutcome, String>,
+    },
     LinkParsed { gen: u64, result: Result<Vec<WorkshopGroup>, String> },
     ThumbReady,
     DlProgress { id: String, done: u64, total: u64 },
@@ -1307,6 +1314,22 @@ fn load_cached_thumb(ctx: &egui::Context, textures: &mut HashMap<(PathBuf, u32),
     Some(tex)
 }
 
+/// A newly picked library folder waiting for the 「迁移还是仅切换」 answer.
+#[derive(Clone)]
+struct PendingLibrary {
+    from: PathBuf,
+    to: PathBuf,
+    source: library::DirStats,
+    target: library::DirStats,
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
 struct App {
     dir: Option<PathBuf>,
     addons: Vec<Addon>,
@@ -1336,6 +1359,12 @@ struct App {
     confirm_delete: Option<String>,
     /// Confirmation dialog before removing the push from the game folder.
     confirm_unpush: bool,
+    /// First launch: ask where the mod library should be stored.
+    first_run: bool,
+    /// Newly chosen library folder, waiting for the migrate / switch-only decision.
+    pending_library: Option<PendingLibrary>,
+    /// Re-push enabled addons once a library move's rescan finishes.
+    push_after_scan: bool,
     alert: Option<(String, String)>,
     cfg: config::Config,
     show_settings: bool,
@@ -1409,16 +1438,21 @@ impl App {
                 _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
             }
         };
-        // Mod library folder: configured path, otherwise `<Documents>\L4D2-Mods` (created on demand).
-        let dir = cfg
-            .library_dir
-            .as_ref()
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .or_else(|| {
-                let d = config::default_library_dir();
-                std::fs::create_dir_all(&d).ok().map(|_| d)
-            });
+        // First launch (no config yet): don't silently pick a folder — ask the user where the
+        // mod library should live. Afterwards: configured path, otherwise `<Documents>\L4D2-Mods`.
+        let first_run = !config::config_path().exists() && cfg.library_dir.is_none();
+        let dir = if first_run {
+            None
+        } else {
+            cfg.library_dir
+                .as_ref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .or_else(|| {
+                    let d = config::default_library_dir();
+                    std::fs::create_dir_all(&d).ok().map(|_| d)
+                })
+        };
         // Game addons folder (push target): configured path, otherwise auto-detected.
         let game_dir = cfg
             .addons_dir
@@ -1467,6 +1501,9 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             confirm_delete: None,
             confirm_unpush: false,
+            first_run,
+            pending_library: None,
+            push_after_scan: false,
             alert: None,
             cfg,
             show_settings: std::env::args().any(|a| a == "--settings"),
@@ -1528,6 +1565,8 @@ impl App {
             // Bring the game folder in line with the library on startup when auto push is on.
             // A manual "移除推送" pauses auto push until the user pushes again.
             app.auto_push_pending = app.cfg.auto_push() && app.game_dir.is_some() && !app.lib_state.push_paused;
+        } else if app.first_run {
+            app.status = "首次使用：请先选择模组库保存位置".to_string();
         } else {
             app.status = "未设置模组库目录，请点击「选择模组库…」".to_string();
         }
@@ -1644,36 +1683,108 @@ impl App {
         else {
             return;
         };
-        self.set_library_dir(folder);
+        self.library_folder_chosen(folder);
     }
 
-    fn set_library_dir(&mut self, dir: PathBuf) {
-        if !dir.is_dir() {
-            self.alert = Some(("目录无效".to_string(), format!("不是有效目录: {}", dir.display())));
+    /// Handle a folder picked for the mod library. On first launch it is adopted directly;
+    /// later, when the current library still holds files, the user is asked whether to
+    /// migrate them to the new folder.
+    fn library_folder_chosen(&mut self, folder: PathBuf) {
+        if self.first_run {
+            if !self.ensure_library_target(&folder) {
+                return;
+            }
+            self.first_run = false;
+            self.switch_library_dir(folder, false);
+            self.toast("已设置模组库位置", color_ok());
             return;
         }
-        let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(x), Ok(y)) => x == y,
-            _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+        if !self.check_library_target(&folder) {
+            return;
+        }
+        if self.dir.as_deref().map(|d| paths_equal(d, &folder)).unwrap_or(false) {
+            self.toast("已经是当前模组库", color_ok());
+            return;
+        }
+        let Some(old) = self.dir.clone() else {
+            self.switch_library_dir(folder, false);
+            return;
         };
+        let source = library::dir_stats(&old);
+        if source.files > 0 {
+            let target = library::dir_stats(&folder);
+            self.pending_library = Some(PendingLibrary {
+                from: old,
+                to: folder,
+                source,
+                target,
+            });
+        } else {
+            self.switch_library_dir(folder, false);
+        }
+    }
+
+    /// A library folder must exist and must not be the game's `addons` folder.
+    fn check_library_target(&mut self, dir: &Path) -> bool {
+        if !dir.is_dir() {
+            self.alert = Some(("目录无效".to_string(), format!("不是有效目录: {}", dir.display())));
+            return false;
+        }
         if let Some(g) = &self.game_dir {
-            if same(&g, &dir) {
+            if paths_equal(g, dir) {
                 self.alert = Some((
                     "目录冲突".to_string(),
                     "模组库不能和游戏的 addons 目录相同：请另选一个文件夹作为模组库（例如 D:\\L4D2-Mods）。".to_string(),
                 ));
-                return;
+                return false;
             }
         }
+        true
+    }
+
+    /// Like [`Self::check_library_target`], but creates the folder first (default location).
+    fn ensure_library_target(&mut self, dir: &Path) -> bool {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            self.alert = Some((
+                "目录无效".to_string(),
+                format!("无法创建文件夹 {}: {}", dir.display(), e),
+            ));
+            return false;
+        }
+        self.check_library_target(dir)
+    }
+
+    /// Point the app at `dir` (saving the config and rescanning). With `repush_links` the
+    /// enabled addons are pushed again once the scan finishes, so game links left dangling
+    /// by moving the library are re-created at the new location.
+    fn switch_library_dir(&mut self, dir: PathBuf, repush_links: bool) {
+        let _ = std::fs::create_dir_all(&dir);
         self.dir = Some(dir.clone());
         self.cfg.library_dir = Some(dir.to_string_lossy().into_owned());
         self.lib_state = library::load(&dir);
+        self.selected = None;
+        self.auto_push_pending = false;
         self.push_synced = false;
         self.push_state_dirty = true;
         if let Err(e) = config::save_config(&self.cfg) {
             self.status = format!("保存配置失败: {}", e);
         }
+        let has_pushed = self.lib_state.last_push.is_some() && !self.lib_state.push_paused;
+        self.push_after_scan = repush_links && self.game_dir.is_some() && has_pushed;
         self.start_scan();
+    }
+
+    fn start_library_move(&mut self, from: PathBuf, to: PathBuf) {
+        if self.op.is_some() || self.dl_running {
+            return;
+        }
+        self.op = Some(Op::MoveLibrary);
+        self.status = "正在迁移模组库…".to_string();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = library::move_library(&from, &to);
+            let _ = tx.send(Msg::LibraryMoved { from, to, result });
+        });
     }
 
     fn pick_game_dir(&mut self) {
@@ -2281,6 +2392,20 @@ impl App {
                     );
                     self.conflicts_dirty = true;
                     self.push_state_dirty = true;
+                    if self.push_after_scan {
+                        self.push_after_scan = false;
+                        if self.game_dir.is_some()
+                            && self.dir.is_some()
+                            && !self.lib_state.push_paused
+                            && !self.cfg.auto_push()
+                        {
+                            // Links left by the old library location are dangling now:
+                            // re-point them without waiting for a manual push.
+                            self.start_push();
+                        } else if self.game_dir.is_some() && !self.lib_state.push_paused {
+                            self.request_push();
+                        }
+                    }
                 }
                 Msg::Checked(addon) => {
                     let a = *addon;
@@ -2628,6 +2753,48 @@ impl App {
                         }
                     }
                 }
+                Msg::LibraryMoved { from, to, result } => {
+                    if self.op == Some(Op::MoveLibrary) {
+                        self.op = None;
+                    }
+                    match result {
+                        Ok(out) => {
+                            let skipped = out.skipped;
+                            self.switch_library_dir(to.clone(), true);
+                            self.status = format!(
+                                "已迁移模组库到 {}（{} 个文件，约 {}{}）",
+                                to.display(),
+                                out.moved,
+                                util::human_size(out.bytes),
+                                if skipped > 0 {
+                                    format!("；旧目录保留 {} 个同名文件", skipped)
+                                } else {
+                                    String::new()
+                                }
+                            );
+                            self.toast(format!("模组库已迁移到 {}", to.display()), color_ok());
+                            if skipped > 0 {
+                                self.alert = Some((
+                                    "部分同名文件未迁移".to_string(),
+                                    format!(
+                                        "新位置已有同名文件，以下 {} 个文件保留在新位置，旧目录 {} 中仍留有对应文件：\n{}",
+                                        skipped,
+                                        from.display(),
+                                        out.skipped_names.join("\n")
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            self.status = format!("迁移失败: {}", e);
+                            self.alert = Some((
+                                "迁移失败".to_string(),
+                                format!("{}\n模组库仍在原位置：{}", e, from.display()),
+                            ));
+                            self.push_state_dirty = true;
+                        }
+                    }
+                }
                 Msg::IpTested(result) => {
                     self.ip_testing = false;
                     match result {
@@ -2965,6 +3132,7 @@ impl App {
                 Some(Op::Import) => Some("正在导入 mod…".to_string()),
                 Some(Op::Push) => Some("正在推送到游戏…".to_string()),
                 Some(Op::Migrate) => Some("正在迁移 mod…".to_string()),
+                Some(Op::MoveLibrary) => Some("正在迁移模组库…".to_string()),
                 None => None,
             };
             let mut do_check = false;
@@ -6728,6 +6896,202 @@ impl App {
         }
     }
 
+    /// First launch: ask where the mod library should live instead of silently using
+    /// `<Documents>\L4D2-Mods`.
+    fn first_run_modal(&mut self, ctx: &egui::Context) {
+        if !self.first_run {
+            return;
+        }
+        let default_dir = config::default_library_dir();
+        let detected_game = self.game_dir.clone();
+        let mut use_default = false;
+        let mut pick_other = false;
+        egui::Window::new("初次使用 · 设置模组库")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(480.0);
+                ui.set_max_width(520.0);
+                ui.label(
+                    RichText::new("欢迎使用 VPKeeper")
+                        .size(fsz(15.0))
+                        .color(color_text()),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "VPKeeper 会把导入或下载的 mod 统一存放在「模组库」文件夹，再按需推送到游戏 addons。请先选择模组库的保存位置：",
+                        )
+                        .size(fsz(12.5)),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("推荐位置（改位置或放其他磁盘时选下面的「选择其他文件夹…」）")
+                        .color(color_weak())
+                        .size(fsz(12.0)),
+                );
+                ui.label(
+                    RichText::new(default_dir.display().to_string())
+                        .monospace()
+                        .size(fsz(12.5)),
+                );
+                ui.add_space(4.0);
+                match &detected_game {
+                    Some(g) => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("已自动检测到游戏 addons：{}", g.display()))
+                                    .color(color_weak())
+                                    .size(fsz(12.0)),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    None => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("未自动检测到游戏 addons 目录，可稍后在设置里手动指定。")
+                                    .color(color_warn())
+                                    .size(fsz(12.0)),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("之后可随时在右上角「选择模组库…」更改位置，并选择是否迁移已有文件。")
+                            .color(color_weak())
+                            .size(fsz(12.0)),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button("使用默认位置")).clicked() {
+                        use_default = true;
+                    }
+                    if ui.button("选择其他文件夹…").clicked() {
+                        pick_other = true;
+                    }
+                });
+            });
+        if use_default {
+            let d = config::default_library_dir();
+            if self.ensure_library_target(&d) {
+                self.first_run = false;
+                self.switch_library_dir(d, false);
+                self.toast("模组库已设为默认位置", color_ok());
+            }
+        }
+        if pick_other {
+            if let Some(folder) = rfd::FileDialog::new()
+                .set_title("选择模组库文件夹（存放 VPK，不要选游戏的 addons）")
+                .pick_folder()
+            {
+                self.library_folder_chosen(folder);
+            }
+        }
+    }
+
+    /// Asked after picking a new library folder while the current one still holds files.
+    fn library_migrate_modal(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.pending_library.clone() else { return };
+        let mut choice: Option<u8> = None; // 1 = migrate, 2 = switch only, 0 = cancel
+        egui::Window::new("迁移模组库？")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(450.0);
+                ui.set_max_width(520.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "当前模组库有 {} 个 mod（共 {} 个文件，约 {}）：",
+                            p.source.vpks,
+                            p.source.files,
+                            util::human_size(p.source.bytes)
+                        ))
+                        .size(fsz(13.5))
+                        .color(color_text()),
+                    )
+                    .wrap(),
+                );
+                ui.label(
+                    RichText::new(p.from.display().to_string())
+                        .monospace()
+                        .color(color_weak())
+                        .size(fsz(12.0)),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("选中的新位置：").size(fsz(12.5)));
+                ui.label(
+                    RichText::new(p.to.display().to_string())
+                        .monospace()
+                        .color(color_weak())
+                        .size(fsz(12.0)),
+                );
+                if p.target.files > 0 {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "新位置已有 {} 个文件（{} 个 mod），同名文件会保留新位置的文件，其余照常迁移。",
+                                p.target.files, p.target.vpks
+                            ))
+                            .color(color_warn())
+                            .size(fsz(12.0)),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "是否把这些文件迁移到新位置？迁移后游戏 addons 中的链接会重新指向新位置；仅切换则旧目录文件保持不动。",
+                        )
+                        .color(color_weak())
+                        .size(fsz(12.0)),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button("迁移到新位置")).clicked() {
+                        choice = Some(1);
+                    }
+                    if ui.button("仅切换，不迁移").clicked() {
+                        choice = Some(2);
+                    }
+                    if ui.button("取消").clicked() {
+                        choice = Some(0);
+                    }
+                });
+            });
+        match choice {
+            Some(1) => {
+                self.pending_library = None;
+                self.start_library_move(p.from, p.to);
+            }
+            Some(2) => {
+                self.pending_library = None;
+                self.switch_library_dir(p.to, false);
+                self.toast("已切换模组库（旧目录文件未迁移）", color_ok());
+            }
+            Some(_) => {
+                self.pending_library = None;
+            }
+            None => {}
+        }
+    }
+
     fn delete_modal(&mut self, ctx: &egui::Context) {
         let Some(key) = self.confirm_delete.clone() else { return };
         let title = self
@@ -7049,6 +7413,8 @@ impl eframe::App for App {
         self.show_diff_window(ctx);
         self.delete_modal(ctx);
         self.unpush_modal(ctx);
+        self.library_migrate_modal(ctx);
+        self.first_run_modal(ctx);
         self.show_alert(ctx);
         self.show_update_dialog(ctx);
         self.show_toast(ctx);

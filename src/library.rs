@@ -518,6 +518,147 @@ pub fn migrate_from_game(
     Ok(outcome)
 }
 
+/// Contents of a library folder: number of mods and total size, used before asking whether
+/// to migrate a library to a new folder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirStats {
+    /// Top-level `.vpk` files.
+    pub vpks: usize,
+    /// All files (state file, previews, `temp/` downloads, ...).
+    pub files: usize,
+    pub bytes: u64,
+}
+
+pub fn dir_stats(dir: &Path) -> DirStats {
+    let mut st = DirStats::default();
+    let Ok(rd) = std::fs::read_dir(dir) else { return st };
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else { continue };
+        if ft.is_dir() {
+            count_files(&ent.path(), &mut st);
+        } else {
+            if ent
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".vpk")
+            {
+                st.vpks += 1;
+            }
+            st.files += 1;
+            st.bytes += ent.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    st
+}
+
+fn count_files(dir: &Path, st: &mut DirStats) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else { continue };
+        if ft.is_dir() {
+            count_files(&ent.path(), st);
+        } else {
+            st.files += 1;
+            st.bytes += ent.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MoveOutcome {
+    pub moved: usize,
+    /// Files left behind because the destination already has a file with the same name.
+    pub skipped: usize,
+    pub skipped_names: Vec<String>,
+    pub bytes: u64,
+}
+
+fn collect_rel_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(root.join(rel)) else { return };
+    for ent in rd.flatten() {
+        let child = rel.join(ent.file_name());
+        let Ok(ft) = ent.file_type() else { continue };
+        if ft.is_dir() {
+            collect_rel_files(root, &child, out);
+        } else {
+            out.push(child);
+        }
+    }
+}
+
+fn prune_empty_dirs(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            prune_empty_dirs(&p);
+            let _ = std::fs::remove_dir(&p);
+        }
+    }
+}
+
+/// Move the whole library folder `from` into `to` (created when missing). Files that already
+/// exist at `to` under the same relative path are kept and reported as skipped; everything
+/// else is moved and empty folders are pruned. If any move fails, files already moved are put
+/// back so the old library stays intact, and an error is returned.
+pub fn move_library(from: &Path, to: &Path) -> Result<MoveOutcome, String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("无法创建新模组库目录: {}", e))?;
+    let from = std::fs::canonicalize(from).map_err(|e| format!("无法访问当前模组库目录: {}", e))?;
+    let to = std::fs::canonicalize(to).map_err(|e| format!("无法访问新模组库目录: {}", e))?;
+    if from == to {
+        return Ok(MoveOutcome::default());
+    }
+    if to.starts_with(&from) {
+        return Err("不能把模组库迁移到它自己的子文件夹".to_string());
+    }
+
+    let mut rels: Vec<PathBuf> = Vec::new();
+    collect_rel_files(&from, Path::new(""), &mut rels);
+    rels.sort();
+
+    let mut plan: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+    let mut outcome = MoveOutcome::default();
+    for rel in rels {
+        let src = from.join(&rel);
+        let dst = to.join(&rel);
+        if dst.exists() {
+            outcome.skipped += 1;
+            outcome.skipped_names.push(rel.to_string_lossy().into_owned());
+            continue;
+        }
+        let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        plan.push((src, dst, size));
+    }
+
+    let mut done: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+    for (src, dst, size) in &plan {
+        let moved = (|| -> Result<(), String> {
+            if dst.exists() {
+                return Err(format!("目标文件已存在: {}", dst.display()));
+            }
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建目录失败 ({}): {}", parent.display(), e))?;
+            }
+            util::move_file(src, dst)
+        })();
+        if let Err(e) = moved {
+            for (s, d, _) in done.iter().rev() {
+                let _ = util::move_file(d, s);
+            }
+            return Err(e);
+        }
+        done.push((src.clone(), dst.clone(), *size));
+    }
+
+    outcome.moved = done.len();
+    outcome.bytes = done.iter().map(|(_, _, s)| *s).sum();
+    prune_empty_dirs(&from);
+    let _ = std::fs::remove_dir(&from);
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,6 +952,76 @@ mod tests {
         // Pushing afterwards exposes it again through a link.
         let out2 = push(&library, &game, &mut st).unwrap();
         assert_eq!(out2.exposed(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dir_stats_counts_mods_and_all_files() {
+        let (root, library, _game) = sandbox("stats");
+        write_vpk(&library, "a.vpk", "A");
+        std::fs::write(library.join("a.meta"), b"{}").unwrap();
+        std::fs::create_dir_all(library.join("temp")).unwrap();
+        std::fs::write(library.join("temp").join("part.bin"), b"12345").unwrap();
+        let st = dir_stats(&library);
+        assert_eq!(st.vpks, 1);
+        assert_eq!(st.files, 3);
+        assert!(st.bytes > 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_library_moves_everything_and_cleans_the_old_folder() {
+        let (root, library, _game) = sandbox("movelib");
+        write_vpk(&library, "a.vpk", "A");
+        std::fs::write(library.join("a.meta"), r#"{"workshop_id":"1"}"#).unwrap();
+        std::fs::create_dir_all(library.join("temp")).unwrap();
+        std::fs::write(library.join("temp").join("part.bin"), b"tmp").unwrap();
+        let mut st = LibraryState::default();
+        st.set_enabled("a.vpk", true);
+        save(&library, &st).unwrap();
+
+        let target = root.join("newlib");
+        let out = move_library(&library, &target).unwrap();
+        assert_eq!(out.skipped, 0);
+        assert_eq!(out.moved, 4, "a.vpk, a.meta, state file, temp/part.bin");
+        assert!(target.join("a.vpk").is_file());
+        assert!(target.join("a.meta").is_file());
+        assert!(target.join("temp").join("part.bin").is_file());
+        assert!(load(&target).is_enabled("a.vpk"));
+        assert!(!library.exists(), "empty old library folder is removed");
+
+        // Choosing a parent folder works too: children land one level up.
+        let parent = root.join("parentlib");
+        std::fs::create_dir_all(&parent).unwrap();
+        let nested = parent.join("inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        let out2 = move_library(&nested, &parent).unwrap();
+        assert_eq!(out2.moved, 0);
+        assert!(!nested.exists());
+
+        // Migrating into the library's own subfolder is rejected.
+        let err = move_library(&target, &target.join("sub")).unwrap_err();
+        assert!(err.contains("子文件夹"), "{}", err);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_library_keeps_destination_copies_and_reports_skips() {
+        let (root, library, _game) = sandbox("moveconflict");
+        write_vpk(&library, "a.vpk", "Old");
+        write_vpk(&library, "b.vpk", "B");
+        let target = root.join("newlib");
+        std::fs::create_dir_all(&target).unwrap();
+        write_vpk(&target, "a.vpk", "New");
+
+        let out = move_library(&library, &target).unwrap();
+        assert_eq!(out.moved, 1);
+        assert_eq!(out.skipped, 1);
+        assert_eq!(out.skipped_names, vec!["a.vpk".to_string()]);
+        assert!(target.join("a.vpk").is_file());
+        assert!(target.join("b.vpk").is_file());
+        assert!(library.join("a.vpk").is_file(), "conflicting source stays in the old folder");
+        assert!(!library.join("b.vpk").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
